@@ -5,6 +5,14 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>IANGINE - Inteligencia Artificial</title>
+  <script>
+    window.UTM_V2_CONFIG = {
+      reglas: [
+        { selector: 'button[onclick*="agenda"]', evento: 'intento_agendar', boton: 'agendar_cita' }
+      ]
+    };
+  </script>
+  <script src="/js/utm-v2.js"></script>
   <script src="https://cdn.tailwindcss.com"></script>
   <link rel="stylesheet" href="styles.css">
 </head>
@@ -195,13 +203,8 @@
     </form>
   </section>
 
-  <!-- Tracking de UTMs y eventos (visita, intento de agendar, cita agendada) -->
+  <!-- Tracking de UTMs y eventos con utm-v2.js -->
   <script>
-    // Webhook del workflow "UTM - Tracking a Airtable" en n8n.
-    const TRACKING_WEBHOOK = "https://n8n.srv902776.hstgr.cloud/webhook/utm-tracking";
-    const SISTEMA = "IANGINE.com";
-
-    const UTM_KEYS = ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term"];
     const SUBSCRIBER_ID_KEY = "iangine_subscriber_id";
     const SUBSCRIBER_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
 
@@ -235,107 +238,22 @@
       } catch (_) { }
     }
 
-    function leerUtmDeUrl() {
-      const params = new URLSearchParams(location.search);
-      const utm = {};
-      UTM_KEYS.forEach((k) => {
-        const v = params.get(k);
-        if (v) utm[k] = v;
-      });
-      return utm;
-    }
-
-    // Guarda los UTMs en localStorage con la fecha de ingreso.
-    // "primera_visita" se escribe una sola vez (primera atribucion);
-    // "ultima_visita" se actualiza cada vez que llegan UTMs nuevos.
-    function guardarUtm() {
-      const utm = leerUtmDeUrl();
-      if (Object.keys(utm).length === 0) return;
-      const registro = { ...utm, fecha_ingreso: new Date().toISOString() };
-      if (!localStorage.getItem("iangine_utm_primera_visita")) {
-        localStorage.setItem("iangine_utm_primera_visita", JSON.stringify(registro));
-      }
-      localStorage.setItem("iangine_utm_ultima_visita", JSON.stringify(registro));
-    }
-
     function obtenerAtribucion() {
       let primera = null, ultima = null;
       try {
-        primera = JSON.parse(localStorage.getItem("iangine_utm_primera_visita"));
-        ultima = JSON.parse(localStorage.getItem("iangine_utm_ultima_visita"));
+        primera = JSON.parse(localStorage.getItem("utmv2_primera_visita") || localStorage.getItem("iangine_utm_primera_visita"));
+        ultima = JSON.parse(localStorage.getItem("utmv2_ultima_visita") || localStorage.getItem("iangine_utm_ultima_visita"));
       } catch (e) { }
       return { utm_primera_visita: primera, utm_ultima_visita: ultima };
     }
 
-    // El ID de contacto lo genera/reutiliza n8n (una fila por visitante en
-    // Airtable "Contactos"). Se persiste en localStorage para ligar todos
-    // los eventos del mismo visitante, incluida la cita que agende despues.
-    let contactoIdResolver = null;
-    const contactoIdPromise = new Promise((resolve) => {
-      contactoIdResolver = resolve;
-    });
+    // Adaptador de compatibilidad: mantiene los nombres antiguos y delega en utm-v2.js
+    window.Tracking = {
+      enviarEvento: function (evento, datos) { window.UtmV2 && window.UtmV2.track(evento, datos); },
+      obtenerContactoId: function () { return window.UtmV2 ? window.UtmV2.contactoId() : ''; }
+    };
 
-    function obtenerContactoId() {
-      return localStorage.getItem("iangine_contacto_id") || null;
-    }
-
-    if (obtenerContactoId() && contactoIdResolver) {
-      contactoIdResolver(obtenerContactoId());
-      contactoIdResolver = null;
-    }
-
-    function guardarContactoId(id) {
-      if (id) {
-        localStorage.setItem("iangine_contacto_id", id);
-        if (contactoIdResolver) {
-          contactoIdResolver(id);
-          contactoIdResolver = null;
-        }
-      }
-    }
-
-    async function enviarEvento(evento, datos = {}) {
-      let cid = obtenerContactoId();
-      if (!cid && evento === "cita_agendada" && contactoIdResolver) {
-        try {
-          cid = await Promise.race([
-            contactoIdPromise,
-            new Promise((res) => setTimeout(() => res(null), 1500)),
-          ]);
-        } catch (_) { }
-        cid = cid || obtenerContactoId();
-      }
-
-      const payload = {
-        evento,
-        sistema: SISTEMA,
-        contacto_id: cid,
-        subscriber_id: obtenerSubscriberId(),
-        fecha: new Date().toISOString(),
-        pagina: location.href,
-        ...obtenerAtribucion(),
-        ...datos,
-      };
-      try {
-        fetch(TRACKING_WEBHOOK, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-          keepalive: true,
-        })
-          .then((r) => r.json())
-          .then((r) => {
-            if (r && r.contacto_id) guardarContactoId(r.contacto_id);
-          })
-          .catch(() => { });
-      } catch (e) { }
-    }
-
-    guardarUtm();
     procesarSubscriberIdUrl();
-
-    // Registrar una visita en cada carga de la página, incluido refresh.
-    enviarEvento("visita");
 
     // El usuario vio el calendario (al menos ~200px visibles en pantalla).
     let agendaVista = false;
@@ -343,7 +261,8 @@
       (entries) => {
         if (!agendaVista && entries.some((e) => e.isIntersecting)) {
           agendaVista = true;
-          enviarEvento("vio_agenda");
+          const sid = obtenerSubscriberId();
+          window.UtmV2 && window.UtmV2.track("vio_agenda", sid ? { subscriber_id: sid } : {});
         }
       },
       { threshold: 0.25 }
@@ -358,7 +277,8 @@
       const contenedorCal = document.getElementById("my-cal-inline-30min");
       if (el && el.tagName === "IFRAME" && contenedorCal.contains(el)) {
         intentoAgendarEnviado = true;
-        enviarEvento("intento_agendar");
+        const sid = obtenerSubscriberId();
+        window.UtmV2 && window.UtmV2.track("intento_agendar", Object.assign({ boton: "calendario_cal" }, sid ? { subscriber_id: sid } : {}));
       }
     });
   </script>
@@ -434,7 +354,9 @@
       const status = booking.status || data.status || null;
       const confirmada = status ? status === "ACCEPTED" : (data.confirmed !== undefined ? data.confirmed : null);
 
-      enviarEvento("cita_agendada", {
+      const sid = obtenerSubscriberId();
+      window.UtmV2 && window.UtmV2.track("cita_agendada", {
+        evento_id: "cal_" + uid,
         cal_booking_uid: booking.uid || data.uid || null,
         cal_evento: (data.eventType && data.eventType.title) || booking.title || data.title || null,
         cal_fecha_cita: booking.startTime || data.startTime || data.date || null,
@@ -444,6 +366,7 @@
         telefono: responses.attendeePhoneNumber || null,
         nombre: responses.name || null,
         correo: responses.email || booking.userPrimaryEmail || null,
+        subscriber_id: sid || undefined,
       });
     }
 
@@ -507,12 +430,14 @@
           }
         );
         alert("✅ Tu mensaje ha sido enviado. Nos pondremos en contacto pronto.");
-        enviarEvento("formulario_enviado", {
+        const sid = obtenerSubscriberId();
+        window.UtmV2 && window.UtmV2.track("formulario_enviado", {
           nombre: formData.nombre,
           apellido: formData.apellido,
           correo: formData.correo,
           telefono: `${formData.codigo}${formData.telefono}`,
           empresa: formData.empresa,
+          subscriber_id: sid || undefined,
         });
         form.reset();
       } catch (error) {
